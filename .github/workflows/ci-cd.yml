@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -16,15 +17,18 @@ concurrency:
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
+  LOCAL_IMAGE: task-api:ci
 
 jobs:
   test:
     name: Lint & test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
           cache: pip
@@ -39,54 +43,91 @@ jobs:
       - name: Run tests
         run: pytest -v
 
-  build-and-push:
-    name: Build & push image
+  build-verify-push:
+    name: Build, verify & push image
     needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v7
-
-      - uses: docker/setup-buildx-action@v4
-
-      - name: Log in to GHCR
-        if: github.event_name == 'push'
-        uses: docker/login-action@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Extract image metadata
         id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
             type=sha,format=short
             type=raw,value=latest,enable={{is_default_branch}}
 
-      - name: Build (and push on main)
-        uses: docker/build-push-action@v7
+      # 1. Build ONCE and load the image into the local Docker daemon.
+      #    Nothing is pushed yet.
+      - name: Build image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          push: ${{ github.event_name == 'push' }}
-          tags: ${{ steps.meta.outputs.tags }}
+          load: true
+          push: false
+          tags: ${{ env.LOCAL_IMAGE }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: APP_VERSION=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      # 2. Run the exact image we built and check it serves /health
+      #    and reports the commit it was built from.
       - name: Smoke-test the image
         run: |
-          docker buildx build --load -t smoke-test:local \
-            --cache-from type=gha .
-          docker run -d --name smoke -p 8000:8000 smoke-test:local
-          for i in $(seq 1 20); do
-            curl -fsS http://localhost:8000/health && exit 0
+          docker run -d --name smoke -p 8000:8000 "$LOCAL_IMAGE"
+          for i in $(seq 1 30); do
+            if body=$(curl -fsS http://localhost:8000/health); then
+              echo "Health response: $body"
+              if echo "$body" | grep -q "\"version\":\"$GITHUB_SHA\""; then
+                echo "Smoke test passed"
+                exit 0
+              fi
+              echo "::error::Image is healthy but reports the wrong version"
+              exit 1
+            fi
             sleep 1
           done
+          echo "::error::Container never became healthy"
           docker logs smoke
           exit 1
+
+      # 3. Fail the build on fixable CRITICAL vulnerabilities.
+      - name: Scan image with Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.LOCAL_IMAGE }}
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          format: table
+
+      # 4. Only now, and only on pushes to main, publish the image
+      #    that passed the checks above. No rebuild.
+      - name: Log in to GHCR
+        if: github.event_name == 'push'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push verified image
+        if: github.event_name == 'push'
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          while IFS= read -r tag; do
+            [ -z "$tag" ] && continue
+            docker tag "$LOCAL_IMAGE" "$tag"
+            docker push "$tag"
+          done <<< "$TAGS"
